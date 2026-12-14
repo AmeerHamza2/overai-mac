@@ -30,6 +30,10 @@ from Quartz import (
     CGEventGetIntegerValueField,
     kCGEventKeyDown,
     kCGKeyboardEventKeycode,
+    kCGEventFlagMaskAlternate,
+    kCGEventFlagMaskCommand,
+    kCGEventFlagMaskControl,
+    kCGEventFlagMaskShift,
     NSEvent,
     NSAlternateKeyMask,
     NSCommandKeyMask,
@@ -38,7 +42,7 @@ from Quartz import (
 )
 
 # Local libraries
-from .constants import LAUNCHER_TRIGGER, LAUNCHER_TRIGGER_MASK
+from .constants import LAUNCHER_TRIGGER, LAUNCHER_TRIGGER_MASK, SCREENSHOT_TRIGGER
 from .health_checks import LOG_DIR
 
 # File for storing the custom trigger
@@ -195,10 +199,19 @@ def global_show_hide_listener(app):
             keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode)
             flags = CGEventGetFlags(event)
             # Debug print for key/flag detection
-            print("Key event detected:", keycode, "flags:", flags, "trigger:", LAUNCHER_TRIGGER)
             if (None in set(LAUNCHER_TRIGGER.values())) and handle_new_trigger:
                 print("  Received keys, establishing new shortcut..", flush=True)
                 handle_new_trigger(event, flags, keycode)
+                return None
+            # Control+Option+arrows / C: move the overlay (Shift = small nudge)
+            ctrl_opt = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate
+            if (flags & ctrl_opt) == ctrl_opt and not (flags & kCGEventFlagMaskCommand) \
+                    and keycode in (123, 124, 125, 126, 8):
+                if app.moveWindowWithKey(keycode, bool(flags & kCGEventFlagMaskShift)):
+                    return None
+            # Silent screenshot into the AI chat (Command+Shift+1 by default)
+            elif keycode == SCREENSHOT_TRIGGER["key"] and (flags & SCREENSHOT_TRIGGER["flags"]) == SCREENSHOT_TRIGGER["flags"]:
+                app.takeScreenshot_(None)
                 return None
             # Use bitwise AND for modifier matching (CMD + G etc)
             elif keycode == LAUNCHER_TRIGGER["key"] and (flags & LAUNCHER_TRIGGER["flags"]) == LAUNCHER_TRIGGER["flags"]:

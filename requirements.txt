@@ -1,5 +1,9 @@
 pyobjc
 pyobjc-framework-Quartz
 pyobjc-framework-WebKit
+pyobjc-framework-AVFoundation
+pyobjc-framework-Speech
 setuptools
 py2app ; platform_system == "Darwin"
+mlx-whisper ; platform_machine == "arm64"
+

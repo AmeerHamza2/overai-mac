@@ -17,3 +17,7 @@ dist/
 
 # Logs
 *.log
+# Local environments and tools
+venv/
+.venv-broken/
+.claude/

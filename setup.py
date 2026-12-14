@@ -12,10 +12,13 @@ OPTIONS = {
     # Optional: your .icns icon
     "iconfile": "overai/logo/icon.icns",
     # Allow microphone & Accessibility prompts by embedding Info.plist keys:
-    "plist": {
-        "NSMicrophoneUsageDescription": "OverAI needs your mic for voice input.",
-        "NSAppleEventsUsageDescription": "OverAI needs accessibility permission for hotkeys."
-    },
+        "plist": {
+            "NSMicrophoneUsageDescription": "OverAI needs your mic to capture and transcribe the interviewer's voice from your speakers during meetings.",
+            "NSSpeechRecognitionUsageDescription": "OverAI needs speech recognition to transcribe meeting audio into text automatically.",
+            "NSCameraUsageDescription": "OverAI may need camera permission for screen recording features (optional).",
+            "NSAppleEventsUsageDescription": "OverAI needs accessibility permission for hotkeys.",
+            "NSDesktopFolderUsageDescription": "OverAI may need screen recording permission to capture system audio (optional)."
+        },
 }
 
 setup(

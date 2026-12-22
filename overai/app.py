@@ -80,11 +80,16 @@ class AppWindow(NSWindow):
 # ---------------------------------------------------------------------------
 
 COLLAPSED_WIDTH = 250
+FRAME_DEFAULTS_KEY = "OverAIPanelFrame"
+MIN_SAVED_SIZE = (420, 380)          # anything smaller isn't remembered
 DEFAULT_WINDOW_SIZE = (560, 640)
 SNAP_DISTANCE = 18
 SCREEN_MARGIN = 8
-GLASS_DEFAULTS_KEY = "OverAIGlassLevel"
-DEFAULT_GLASS_LEVEL = 0.82
+GLASS_DEFAULTS_KEY = "OverAIClearLevel"
+DEFAULT_GLASS_LEVEL = 0.55          # how dark the see-through background is
+MIN_GLASS_LEVEL = 0.15
+BLUR_DEFAULTS_KEY = "OverAIBlurBehind"
+ICON_TINT = NSColor.colorWithWhite_alpha_(1.0, 0.85)
 
 
 # Top bar: drag anywhere on it to move (with edge snapping), double-click to collapse.
@@ -219,7 +224,7 @@ class TintView(NSView):
         self.setNeedsDisplay_(True)
 
     def drawRect_(self, rect):
-        NSColor.windowBackgroundColor().colorWithAlphaComponent_(self.level).setFill()
+        NSColor.colorWithCalibratedWhite_alpha_(0.06, self.level).setFill()
         NSRectFillUsingOperation(rect, NSCompositingOperationSourceOver)
 
 
@@ -257,6 +262,166 @@ class StatusDot(NSView):
         self.setToolTip_(tips.get(state, ""))
 
 
+# Teleprompter panel: narrower and taller, sized to the screen
+TELEPROMPTER_WIDTH = (520, 700, 0.42)    # min, max, share of screen width
+TELEPROMPTER_HEIGHT = (440, 660, 0.64)   # min, max, share of screen height
+
+
+# Rounded "pill" button with white text, like a HUD. Brightens on hover.
+class PillButton(NSButton):
+    def initWithFrame_(self, frame):
+        self = objc.super(PillButton, self).initWithFrame_(frame)
+        if self is None:
+            return None
+        self.setBordered_(False)
+        self.setWantsLayer_(True)
+        self.setFocusRingType_(NSFocusRingTypeNone)
+        self._hover = False
+        self._fill = NSColor.whiteColor()
+        self._fillAlpha = 0.14
+        self._labelWidth = 40
+        tracking = NSTrackingArea.alloc().initWithRect_options_owner_userInfo_(
+            NSZeroRect,
+            NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways | NSTrackingInVisibleRect,
+            self, None,
+        )
+        self.addTrackingArea_(tracking)
+        self._refreshBackground()
+        return self
+
+    def acceptsFirstMouse_(self, event):
+        return True
+
+    def setFrame_(self, frame):
+        objc.super(PillButton, self).setFrame_(frame)
+        if self.layer() is not None:
+            self.layer().setCornerRadius_(frame.size.height / 2)
+
+    def mouseEntered_(self, event):
+        self._hover = True
+        self._refreshBackground()
+
+    def mouseExited_(self, event):
+        self._hover = False
+        self._refreshBackground()
+
+    @objc.python_method
+    def setFill(self, color, alpha):
+        self._fill = color
+        self._fillAlpha = alpha
+        self._refreshBackground()
+
+    @objc.python_method
+    def _refreshBackground(self):
+        alpha = min(1.0, self._fillAlpha + (0.12 if self._hover else 0.0))
+        self.layer().setBackgroundColor_(self._fill.colorWithAlphaComponent_(alpha).CGColor())
+
+    @objc.python_method
+    def setLabel(self, text, dot_color=None):
+        title = NSMutableAttributedString.alloc().init()
+        if dot_color is not None:
+            title.appendAttributedString_(NSAttributedString.alloc().initWithString_attributes_(
+                "● ", {NSForegroundColorAttributeName: dot_color,
+                       NSFontAttributeName: NSFont.systemFontOfSize_(10)}))
+        title.appendAttributedString_(NSAttributedString.alloc().initWithString_attributes_(
+            text, {NSForegroundColorAttributeName: NSColor.whiteColor(),
+                   NSFontAttributeName: NSFont.systemFontOfSize_weight_(12, NSFontWeightSemibold)}))
+        self.setAttributedTitle_(title)
+        self._labelWidth = title.size().width
+
+    @objc.python_method
+    def preferredWidth(self):
+        return int(self._labelWidth + 24)
+
+
+# Keeps the answer in your line of sight: when a new answer starts, it is
+# scrolled to the top of the panel (so it fills the panel as it's written),
+# and long questions you sent are folded to 2 lines (hover to read them all).
+ANSWER_FOCUS_SCRIPT = """
+(function() {
+    const ASSISTANT = '[data-message-author-role="assistant"], [data-is-streaming], ' +
+                      '.font-claude-response, .font-claude-message, model-response, .ds-markdown';
+    const USER_TEXT = [
+        '[data-message-author-role="user"] .whitespace-pre-wrap',
+        '[data-testid="user-message"]',
+        'user-query .query-text',
+        '.user-query-bubble-with-background'
+    ];
+    function addStyle() {
+        if (document.getElementById('overai-answer-style')) return;
+        const st = document.createElement('style');
+        st.id = 'overai-answer-style';
+        st.textContent =
+            USER_TEXT.join(', ') + ' { display: -webkit-box !important; -webkit-line-clamp: 2 !important; ' +
+            '-webkit-box-orient: vertical !important; overflow: hidden !important; } ' +
+            USER_TEXT.map(s => s + ':hover').join(', ') +
+            ' { -webkit-line-clamp: unset !important; display: block !important; } ' +
+            ASSISTANT + ' { scroll-margin-top: 48px; }';
+        (document.head || document.documentElement).appendChild(st);
+    }
+    addStyle();
+
+    const outermost = (el) => {
+        let t = el;
+        while (t.parentElement && t.parentElement.closest(ASSISTANT)) t = t.parentElement.closest(ASSISTANT);
+        return t;
+    };
+    const seen = new WeakSet();
+    let userScrolledAt = 0;
+    window.addEventListener('wheel', (e) => { if (e.isTrusted) userScrolledAt = Date.now(); },
+                            { passive: true, capture: true });
+
+    // Answers already on the page when it loads are left alone.
+    setTimeout(() => document.querySelectorAll(ASSISTANT).forEach(el => seen.add(outermost(el))), 1500);
+
+    function scrollerOf(el) {
+        for (let p = el.parentElement; p; p = p.parentElement) {
+            const oy = window.getComputedStyle(p).overflowY;
+            if ((oy === 'auto' || oy === 'scroll') && p.scrollHeight > p.clientHeight) return p;
+        }
+        return document.scrollingElement;
+    }
+
+    function pinToTop(el) {
+        const started = Date.now();
+        const sc = scrollerOf(el);
+        // A new answer starts tiny, and you can't scroll something to the top when
+        // there's nothing below it: give it a panel's worth of height to grow into.
+        if (sc && sc !== document.scrollingElement) {
+            el.style.setProperty('min-height', Math.max(0, sc.clientHeight - 70) + 'px');
+        }
+        const tick = () => {
+            if (userScrolledAt > started || !el.isConnected) return;   // you scrolled: stop
+            const top = el.getBoundingClientRect().top -
+                        (sc && sc !== document.scrollingElement ? sc.getBoundingClientRect().top : 0);
+            if (Math.abs(top - 48) > 20) el.scrollIntoView({ block: 'start' });   // 48px: room for a site's top bar
+            // Keep it there while the answer is being written (sites keep
+            // scrolling to the bottom), for up to 30 seconds.
+            if (Date.now() - started < 30000) setTimeout(tick, 300);
+        };
+        tick();
+    }
+
+    let pending = false;
+    new MutationObserver(() => {
+        if (pending) return;
+        pending = true;
+        setTimeout(() => {
+            pending = false;
+            addStyle();
+            const all = document.querySelectorAll(ASSISTANT);
+            if (!all.length) return;
+            const newest = outermost(all[all.length - 1]);
+            if (!seen.has(newest)) {
+                seen.add(newest);
+                pinToTop(newest);
+            }
+        }, 200);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+})();
+"""
+
+
 # Page CSS/JS used when the overlay is see-through: page backgrounds become
 # transparent (big layout areas only), so the blurred desktop shows behind
 # the text; message bubbles, code blocks, menus and the message box keep
@@ -286,7 +451,8 @@ GLASS_PAGE_SCRIPT = """
             if (!st) {
                 st = document.createElement('style');
                 st.id = 'overai-glass-style';
-                st.textContent = 'html, body { background: transparent !important; background-color: transparent !important; }';
+                st.textContent = 'html, body { background: transparent !important; background-color: transparent !important; } ' +
+                    'body, body * { text-shadow: 0 1px 2px rgba(0,0,0,0.85), 0 0 1px rgba(0,0,0,0.6); }';
                 (document.head || document.documentElement).appendChild(st);
             }
             window.__overaiGlassScan();
@@ -334,6 +500,7 @@ class AppDelegate(NSObject):
         self.isCollapsed = False
         self._expandedFrame = None
         self._fadeToken = 0
+        self._loadComfortSettings()
         self.window = AppWindow.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(500, 200, DEFAULT_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[1]),
             NSBorderlessWindowMask | NSResizableWindowMask,
@@ -347,15 +514,9 @@ class AppDelegate(NSObject):
         )
         self.window.setMinSize_(NSMakeSize(320, 240))
         self.window.setHasShadow_(True)
-        # Save the last position and size
-        self.window.setFrameAutosaveName_(FRAME_SAVE_NAME)
-        # If it was saved while collapsed (or too small), open at normal size
-        saved = self.window.frame()
-        if saved.size.width < 320 or saved.size.height < 240:
-            top = saved.origin.y + saved.size.height
-            self.window.setFrame_display_(NSMakeRect(saved.origin.x, top - DEFAULT_WINDOW_SIZE[1],
-                                                     DEFAULT_WINDOW_SIZE[0], DEFAULT_WINDOW_SIZE[1]), False)
-        self._ensureOnScreen()
+        # Reopen at the last *full-size* position and size. (The small bar and the
+        # teleprompter strip are never saved, so it can't reopen tiny.)
+        self._restoreSavedFrame()
         # Create the webview for the main application.
         config = WKWebViewConfiguration.alloc().init()
         config.preferences().setJavaScriptCanOpenWindowsAutomatically_(True)
@@ -389,7 +550,9 @@ class AppDelegate(NSObject):
         content_view.layer().setCornerRadius_(CORNER_RADIUS)
         content_view.layer().setMasksToBounds_(True)
         content_view.layer().setBorderWidth_(0.5)
-        content_view.layer().setBorderColor_(NSColor.colorWithWhite_alpha_(0.5, 0.35).CGColor())
+        content_view.layer().setBorderColor_(NSColor.colorWithWhite_alpha_(1.0, 0.18).CGColor())
+        # Dark look everywhere; the AI sites also switch to their dark theme (light text)
+        self.window.setAppearance_(NSAppearance.appearanceNamed_(NSAppearanceNameDarkAqua))
         self.window.setContentView_(content_view)
         content_bounds = content_view.bounds()
 
@@ -399,6 +562,7 @@ class AppDelegate(NSObject):
         self.glass_view.setBlendingMode_(NSVisualEffectBlendingModeBehindWindow)
         self.glass_view.setState_(NSVisualEffectStateActive)
         self.glass_view.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
+        self.glass_view.setHidden_(not self.blurBehind)   # off: what's behind stays sharp
         content_view.addSubview_(self.glass_view)
         self.tint_view = TintView.alloc().initWithFrame_(content_bounds)
         self.tint_view.setAutoresizingMask_(NSViewWidthSizable | NSViewHeightSizable)
@@ -407,7 +571,7 @@ class AppDelegate(NSObject):
         try:
             stored = NSUserDefaults.standardUserDefaults().objectForKey_(GLASS_DEFAULTS_KEY)
             if stored is not None:
-                self.glassLevel = min(1.0, max(0.3, float(stored)))
+                self.glassLevel = min(1.0, max(MIN_GLASS_LEVEL, float(stored)))
         except Exception:
             pass
         self.tint_view.level = self.glassLevel
@@ -419,10 +583,9 @@ class AppDelegate(NSObject):
         self.drag_area.onDoubleClick = lambda: self.toggleCollapsed_(None)
         content_view.addSubview_(self.drag_area)
 
-        self.close_button = self._makeBarButton("xmark.circle.fill", "hideWindow:", "Hide (⌘H)")
-        self.drag_area.addSubview_(self.close_button)
+        self.drag_area.layer().setBackgroundColor_(NSColor.colorWithWhite_alpha_(1.0, 0.07).CGColor())
 
-        self.ai_selector = NSPopUpButton.alloc().initWithFrame_(NSMakeRect(36, 8, 130, 22))
+        self.ai_selector = NSPopUpButton.alloc().initWithFrame_(NSMakeRect(8, 8, 112, 22))
         self.ai_selector.setControlSize_(NSControlSizeSmall)
         self.ai_selector.setFont_(NSFont.systemFontOfSize_(NSFont.smallSystemFontSize()))
         for name in AI_SERVICES.keys():
@@ -431,8 +594,27 @@ class AppDelegate(NSObject):
         self.ai_selector.setAction_("aiServiceChanged:")
         self.drag_area.addSubview_(self.ai_selector)
 
-        self.status_dot = StatusDot.alloc().initWithFrame_(NSMakeRect(0, 0, 9, 9))
-        self.drag_area.addSubview_(self.status_dot)
+        # "● Listening" pill: shows transcription state, click to mute/unmute
+        self.status_pill = PillButton.alloc().initWithFrame_(NSMakeRect(0, 0, 100, 24))
+        self.status_pill.setFill(NSColor.whiteColor(), 0.10)
+        self.status_pill.setTarget_(self)
+        self.status_pill.setAction_("statusPillClicked:")
+        self.drag_area.addSubview_(self.status_pill)
+        self.status_dot = None
+
+        self.clear_button = PillButton.alloc().initWithFrame_(NSMakeRect(0, 0, 50, 24))
+        self.clear_button.setLabel("Clear")
+        self.clear_button.setToolTip_("Clear the transcript and the message box")
+        self.clear_button.setTarget_(self)
+        self.clear_button.setAction_("clearTranscript:")
+        self.drag_area.addSubview_(self.clear_button)
+
+        self.close_button = PillButton.alloc().initWithFrame_(NSMakeRect(0, 0, 50, 24))
+        self.close_button.setLabel("Hide")
+        self.close_button.setToolTip_("Shrink to a small bar - click ⌄ or double-click it to bring the panel back")
+        self.close_button.setTarget_(self)
+        self.close_button.setAction_("hideToPill:")
+        self.drag_area.addSubview_(self.close_button)
 
         self.grip_view = GripView.alloc().initWithFrame_(NSMakeRect(0, 0, 40, 20))
         self.drag_area.addSubview_(self.grip_view)
@@ -444,15 +626,19 @@ class AppDelegate(NSObject):
         self.drag_area.addSubview_(self.title_label)
 
         self.glass_slider = NSSlider.sliderWithValue_minValue_maxValue_target_action_(
-            self.glassLevel, 0.3, 1.0, self, "glassChanged:"
+            self.glassLevel, MIN_GLASS_LEVEL, 1.0, self, "glassChanged:"
         )
         self.glass_slider.setControlSize_(NSControlSizeSmall)
         self.glass_slider.setContinuous_(True)
-        self.glass_slider.setToolTip_("Transparency - left: see-through, right: solid")
+        self.glass_slider.setToolTip_("Background - left: see-through, right: solid")
         self.drag_area.addSubview_(self.glass_slider)
 
         self.screenshot_button = self._makeBarButton("camera.fill", "takeScreenshot:", "Screenshot to chat (⌘⇧1) - silent")
         self.drag_area.addSubview_(self.screenshot_button)
+
+        self.teleprompter_button = self._makeBarButton("rectangle.topthird.inset.filled", "toggleTeleprompter:",
+                                                       "Teleprompter mode - top of screen, near the camera (⌃⌥T)")
+        self.drag_area.addSubview_(self.teleprompter_button)
 
         self.collapse_button = self._makeBarButton("chevron.up", "toggleCollapsed:", "Collapse (or double-click the bar)")
         self.drag_area.addSubview_(self.collapse_button)
@@ -492,6 +678,9 @@ class AppDelegate(NSObject):
         glass_script = WKUserScript.alloc().initWithSource_injectionTime_forMainFrameOnly_(
             GLASS_PAGE_SCRIPT, WKUserScriptInjectionTimeAtDocumentEnd, True)
         user_content_controller.addUserScript_(glass_script)
+        answer_script = WKUserScript.alloc().initWithSource_injectionTime_forMainFrameOnly_(
+            ANSWER_FOCUS_SCRIPT, WKUserScriptInjectionTimeAtDocumentEnd, True)
+        user_content_controller.addUserScript_(answer_script)
         
         # Inject JavaScript for auto-filling chat input fields and monitoring
         autoFillScript = """
@@ -664,9 +853,42 @@ class AppDelegate(NSObject):
                 } catch (e) {}
             };
 
+            // Keep the message box short (it scrolls instead of growing), so
+            // long transcripts never cover the answer.
+            window.__overaiCapComposer = function(el) {
+                if (!el) return;
+                const MAX = 80;   // about 3 lines; longer text scrolls inside the box
+                // One page-wide rule for the known message boxes of each site
+                if (!document.getElementById('overai-composer-style')) {
+                    const st = document.createElement('style');
+                    st.id = 'overai-composer-style';
+                    st.textContent =
+                        '#prompt-textarea, textarea[name="prompt"], #mobile-composer-prompt, ' +
+                        'fieldset div.ProseMirror[contenteditable="true"], [data-testid="chat-input"], ' +
+                        'rich-textarea .ql-editor, #chat-input, form textarea ' +
+                        '{ max-height: ' + MAX + 'px !important; min-height: 0 !important; overflow-y: auto !important; }';
+                    (document.head || document.documentElement).appendChild(st);
+                }
+                // The box we actually type into...
+                el.style.setProperty('max-height', MAX + 'px', 'important');
+                el.style.setProperty('min-height', '0', 'important');
+                el.style.setProperty('overflow-y', 'auto', 'important');
+                // ...and any scrolling wrapper around it inside the composer, which
+                // some sites let grow instead of the box itself.
+                const stop = el.closest('form, fieldset') || document.body;
+                let p = el.parentElement;
+                for (let i = 0; p && p !== stop && i < 6; i++, p = p.parentElement) {
+                    const oy = window.getComputedStyle(p).overflowY;
+                    if ((oy === 'auto' || oy === 'scroll') && p.getBoundingClientRect().height > MAX + 24) {
+                        p.style.setProperty('max-height', (MAX + 24) + 'px', 'important');
+                    }
+                }
+            };
+
             window.fillChatInput = function(text) {
                 const el = window.findChatInput();
                 if (!el) return false;
+                window.__overaiCapComposer(el);
                 window.__overaiReportTarget(el);
                 const current = (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') ? el.value : el.innerText;
                 if ((current || '').trim() === (text || '').trim()) return true;
@@ -677,6 +899,8 @@ class AppDelegate(NSObject):
                     window.startInputMonitoring(el);
                 }
                 window.lastInputValue = text;
+                // Show the newest words
+                setTimeout(() => { el.scrollTop = el.scrollHeight; }, 120);
                 return true;
             };
 
@@ -722,6 +946,16 @@ class AppDelegate(NSObject):
                 // Also listen to input events
                 inputElement.addEventListener('input', () => window.__overaiCheckSent(inputElement));
 
+                // Sites clear a plain text box from code after sending, which fires no
+                // event at all, so also check it twice a second.
+                if (inputElement.tagName === 'TEXTAREA' || inputElement.tagName === 'INPUT') {
+                    clearInterval(window.__overaiPoll);
+                    window.__overaiPoll = setInterval(() => {
+                        if (!inputElement.isConnected) { clearInterval(window.__overaiPoll); return; }
+                        window.__overaiCheckSent(inputElement);
+                    }, 500);
+                }
+
                 // Observe changes to the input element
                 observer.observe(inputElement, {
                     characterData: true,
@@ -736,6 +970,7 @@ class AppDelegate(NSObject):
             window.focusChatInput = function() {
                 const el = window.findChatInput();
                 if (!el) return false;
+                window.__overaiCapComposer(el);
                 window.__overaiReportTarget(el);
                 window.__overaiProgrammaticFocus = true;
                 el.focus();
@@ -838,6 +1073,19 @@ class AppDelegate(NSObject):
         reset_item.setTarget_(self)
         reset_item.setImage_(NSImage.imageWithSystemSymbolName_accessibilityDescription_("arrow.counterclockwise", None))
         menu.addItem_(reset_item)
+
+        menu.addItem_(NSMenuItem.separatorItem())
+
+        def comfort_item(title, action, symbol):
+            item = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, action, "")
+            item.setTarget_(self)
+            item.setImage_(NSImage.imageWithSystemSymbolName_accessibilityDescription_(symbol, None))
+            menu.addItem_(item)
+            return item
+
+        self.teleprompter_item = comfort_item("Teleprompter Mode (⌃⌥T)", "toggleTeleprompter:", "text.aligncenter")
+        self.blur_item = comfort_item("Blur Background", "toggleBlur:", "drop")
+        self._refreshComfortMenu()
 
         menu.addItem_(NSMenuItem.separatorItem())
 
@@ -968,6 +1216,7 @@ class AppDelegate(NSObject):
 
     # Hide the overlay (fades out) and allow focus to return to the previous app.
     def hideWindow_(self, sender):
+        print("🙈 OverAI hidden - press ⌘G (or menu bar icon → Show OverAI) to bring it back")
         # Do not disable event tap when hiding overlay, so the global hotkey remains active
         self._fadeToken += 1
         token = self._fadeToken
@@ -1054,6 +1303,36 @@ class AppDelegate(NSObject):
     # Handler for when the window resizes (adjusts the drag area).
     def windowDidResize_(self, notification):
         self._layoutChrome()
+        self._saveFrame()
+
+    def windowDidMove_(self, notification):
+        self._saveFrame()
+
+    @objc.python_method
+    def _saveFrame(self):
+        if getattr(self, "isCollapsed", False) or getattr(self, "isTeleprompter", False):
+            return
+        f = self.window.frame()
+        if f.size.width < MIN_SAVED_SIZE[0] or f.size.height < MIN_SAVED_SIZE[1]:
+            return
+        NSUserDefaults.standardUserDefaults().setObject_forKey_(NSStringFromRect(f), FRAME_DEFAULTS_KEY)
+
+    @objc.python_method
+    def _restoreSavedFrame(self):
+        rect = None
+        try:
+            saved = NSUserDefaults.standardUserDefaults().stringForKey_(FRAME_DEFAULTS_KEY)
+            if saved:
+                r = NSRectFromString(saved)
+                if r.size.width >= MIN_SAVED_SIZE[0] and r.size.height >= MIN_SAVED_SIZE[1]:
+                    rect = r
+        except Exception:
+            rect = None
+        if rect is None:
+            self.resetWindowPosition_(None)
+            return
+        self.window.setFrame_display_(rect, False)
+        self._ensureOnScreen()
 
     # Handler for setting the background color based on the web page background color.
     def userContentController_didReceiveScriptMessage_(self, userContentController, message):
@@ -1399,7 +1678,7 @@ class AppDelegate(NSObject):
         button.setBezelStyle_(NSBezelStyleRecessed)
         button.setShowsBorderOnlyWhileMouseInside_(True)  # highlight on hover
         button.setImagePosition_(NSImageOnly)
-        button.setContentTintColor_(NSColor.secondaryLabelColor())
+        button.setContentTintColor_(ICON_TINT)
         button.setToolTip_(tooltip)
         button.setFrame_(NSMakeRect(0, 0, 26, 24))
         return button
@@ -1411,32 +1690,53 @@ class AppDelegate(NSObject):
         H = DRAG_AREA_HEIGHT
         self.drag_area.setFrame_(NSMakeRect(0, h - H, w, H))
         by = (H - 24) / 2
-        self.close_button.setFrameOrigin_(NSMakePoint(6, by))
-        self.collapse_button.setFrameOrigin_(NSMakePoint(w - 32, by))
-        self.screenshot_button.setFrameOrigin_(NSMakePoint(w - 60, by))
         collapsed = self.isCollapsed
-        for view in (self.ai_selector, self.glass_slider, self.grip_view, self.webview, self.resize_grip):
-            view.setHidden_(collapsed)
-        self.title_label.setHidden_(not collapsed)
+        self.title_label.setHidden_(True)
+        self.collapse_button.setFrameOrigin_(NSMakePoint(w - 32, by))
+        status_w = self.status_pill.preferredWidth()
+
         if collapsed:
-            self.status_dot.setFrameOrigin_(NSMakePoint(38, (H - 9) / 2))
-            self.title_label.sizeToFit()
-            lh = self.title_label.frame().size.height
-            self.title_label.setFrameOrigin_(NSMakePoint(54, (H - lh) / 2))
+            for view in (self.ai_selector, self.glass_slider, self.grip_view, self.webview, self.resize_grip,
+                         self.teleprompter_button, self.clear_button, self.close_button):
+                view.setHidden_(True)
+            self.status_pill.setFrame_(NSMakeRect(8, by, status_w, 24))
+            self.screenshot_button.setFrameOrigin_(NSMakePoint(w - 60, by))
             self.collapse_button.setImage_(NSImage.imageWithSystemSymbolName_accessibilityDescription_("chevron.down", "Expand"))
             self.collapse_button.setToolTip_("Expand (or double-click the bar)")
             return
+
+        for view in (self.ai_selector, self.webview, self.teleprompter_button, self.clear_button, self.close_button):
+            view.setHidden_(False)
         self.collapse_button.setImage_(NSImage.imageWithSystemSymbolName_accessibilityDescription_("chevron.up", "Collapse"))
         self.collapse_button.setToolTip_("Collapse (or double-click the bar)")
-        self.ai_selector.setFrame_(NSMakeRect(34, (H - 22) / 2, 128, 22))
-        self.status_dot.setFrameOrigin_(NSMakePoint(170, (H - 9) / 2))
-        slider_w = 80
-        self.glass_slider.setFrame_(NSMakeRect(w - 66 - slider_w, (H - 18) / 2, slider_w, 18))
-        # Grip in the middle, only if there's room between the left and right controls
-        left_end, right_start = 185, w - 66 - slider_w - 6
-        self.grip_view.setFrame_(NSMakeRect((w - 40) / 2, (H - 20) / 2, 40, 20))
+
+        # Left: AI picker, status pill
+        self.ai_selector.setFrame_(NSMakeRect(8, (H - 22) / 2, 112, 22))
+        self.status_pill.setFrame_(NSMakeRect(126, by, status_w, 24))
+        left_end = 126 + status_w + 8
+
+        # Right (from the edge): collapse, Hide, Clear, screenshot, teleprompter, slider
+        hide_w = self.close_button.preferredWidth()
+        hide_x = w - 36 - hide_w
+        self.close_button.setFrame_(NSMakeRect(hide_x, by, hide_w, 24))
+        clear_w = self.clear_button.preferredWidth()
+        clear_x = hide_x - 6 - clear_w
+        self.clear_button.setFrame_(NSMakeRect(clear_x, by, clear_w, 24))
+        shot_x = clear_x - 30
+        self.screenshot_button.setFrameOrigin_(NSMakePoint(shot_x, by))
+        tele_x = shot_x - 28
+        self.teleprompter_button.setFrameOrigin_(NSMakePoint(tele_x, by))
+        slider_w = 70
+        slider_x = tele_x - 6 - slider_w
+        self.glass_slider.setFrame_(NSMakeRect(slider_x, (H - 18) / 2, slider_w, 18))
+        self.glass_slider.setHidden_(slider_x < left_end)
+        right_start = slider_x if slider_x >= left_end else tele_x
+        # Grip in the middle, only if there's room
+        self.grip_view.setFrame_(NSMakeRect(left_end + (right_start - left_end - 40) / 2, (H - 20) / 2, 40, 20))
         self.grip_view.setHidden_(right_start - left_end < 50)
+
         self.webview.setFrame_(NSMakeRect(0, 0, w, h - H))
+        self.resize_grip.setHidden_(False)
         self.resize_grip.setFrameOrigin_(NSMakePoint(w - 16, 0))
 
     def statusTimerFired_(self, timer):
@@ -1444,7 +1744,8 @@ class AppDelegate(NSObject):
 
     @objc.python_method
     def _updateStatusDot(self):
-        if not getattr(self, "status_dot", None):
+        pill = getattr(self, "status_pill", None)
+        if pill is None:
             return
         service = self.transcriptionService
         if not self.isTranscriptionEnabled:
@@ -1457,7 +1758,48 @@ class AppDelegate(NSObject):
             state = "error"
         else:
             state = "starting"
-        self.status_dot.setState_(state)
+        if state == getattr(self, "_pillState", None):
+            return
+        self._pillState = state
+        label, color, tip = {
+            "listening": ("Listening", NSColor.systemGreenColor(), "Transcribing the interviewer - click to mute (⌘M)"),
+            "muted": ("Muted", NSColor.systemOrangeColor(), "Muted - click to resume"),
+            "starting": ("Starting…", NSColor.systemYellowColor(), "Starting transcription..."),
+            "error": ("No audio", NSColor.systemRedColor(),
+                      "Can't hear system audio - allow Screen & System Audio Recording for Terminal, then restart"),
+            "off": ("Off", NSColor.grayColor(), "Interview Assistant is off - click to turn on"),
+        }[state]
+        pill.setLabel(label, dot_color=color)
+        pill.setToolTip_(tip)
+        self._layoutChrome()
+
+    def statusPillClicked_(self, sender):
+        if not self.isTranscriptionEnabled:
+            self.toggleTranscription_(None)
+        else:
+            self.toggleMute_(None)
+
+    # "Hide" button: shrink to the small bar instead of disappearing, so it's
+    # always one click away. (⌘G still hides it completely and brings it back.)
+    def hideToPill_(self, sender):
+        if not self.isCollapsed:
+            self.toggleCollapsed_(None)
+
+    # Clear the transcript and the message box (start fresh for the next question)
+    def clearTranscript_(self, sender):
+        service = self.transcriptionService
+        if service is not None and service.isTranscribing:
+            service.manualRestart()   # resets the transcript and clears the box
+        else:
+            self.lastTranscribedText = ""
+            self.clearChatInput()
+
+    # Blur what's behind the overlay (off by default so faces stay sharp)
+    def toggleBlur_(self, sender):
+        self.blurBehind = not self.blurBehind
+        self.glass_view.setHidden_(not self.blurBehind)
+        NSUserDefaults.standardUserDefaults().setBool_forKey_(self.blurBehind, BLUR_DEFAULTS_KEY)
+        self._refreshComfortMenu()
 
     # Transparency slider
     def glassChanged_(self, sender):
@@ -1465,7 +1807,7 @@ class AppDelegate(NSObject):
 
     @objc.python_method
     def _applyGlass(self, level, save=True):
-        level = min(1.0, max(0.3, level))
+        level = min(1.0, max(MIN_GLASS_LEVEL, level))
         self.glassLevel = level
         self.tint_view.level = level
         self.tint_view.setNeedsDisplay_(True)
@@ -1546,9 +1888,13 @@ class AppDelegate(NSObject):
         bottom = vf.origin.y + SCREEN_MARGIN
         top = vf.origin.y + vf.size.height - f.size.height - SCREEN_MARGIN
         if keycode == 123:      # left
-            x = max(left, x - step) if nudge else left
+            if not nudge:
+                return self.stepWindowPosition(-1)
+            x = max(left, x - step)
         elif keycode == 124:    # right
-            x = min(right, x + step) if nudge else right
+            if not nudge:
+                return self.stepWindowPosition(1)
+            x = min(right, x + step)
         elif keycode == 126:    # up
             y = min(top, y + step) if nudge else top
         elif keycode == 125:    # down
@@ -1559,6 +1905,29 @@ class AppDelegate(NSObject):
         else:
             return False
         self.window.setFrame_display_animate_(NSMakeRect(x, y, f.size.width, f.size.height), True, True)
+        return True
+
+    # ⌘⇧← / ⌘⇧→ : step between three spots - left, centre, right (keeps the height)
+    @objc.python_method
+    def stepWindowPosition(self, direction):
+        if not self.window.isVisible() or NSApp.isHidden():
+            return False   # overlay hidden: let the keys work normally in other apps
+        f = self.window.frame()
+        screen = self.window.screen() or NSScreen.mainScreen()
+        vf = screen.visibleFrame()
+        slots = [
+            vf.origin.x + SCREEN_MARGIN,                                   # left
+            vf.origin.x + (vf.size.width - f.size.width) / 2,              # centre
+            vf.origin.x + vf.size.width - f.size.width - SCREEN_MARGIN,    # right
+        ]
+        if direction > 0:
+            ahead = [x for x in slots if x > f.origin.x + 5]
+            target = ahead[0] if ahead else slots[-1]
+        else:
+            ahead = [x for x in slots if x < f.origin.x - 5]
+            target = ahead[-1] if ahead else slots[0]
+        self.window.setFrame_display_animate_(
+            NSMakeRect(target, f.origin.y, f.size.width, f.size.height), True, True)
         return True
 
     @objc.python_method
@@ -1597,5 +1966,67 @@ class AppDelegate(NSObject):
     def _afterPageLoad(self):
         self._fillProblemReported = None
         self._applyGlass(self.glassLevel, save=False)
+        # Keep the message box short from the start, not only once text arrives
+        self.webview.evaluateJavaScript_completionHandler_(
+            "window.findChatInput && window.__overaiCapComposer && window.__overaiCapComposer(window.findChatInput())", None)
         if self.isTranscriptionEnabled and self.lastTranscribedText:
             self.autoFillChatInput(self.lastTranscribedText)
+
+    # ------------------------------------------------------------------
+    # Teleprompter mode
+    # ------------------------------------------------------------------
+
+    @objc.python_method
+    def _loadComfortSettings(self):
+        self.isTeleprompter = False
+        self._preTeleprompterFrame = None
+        try:
+            self.blurBehind = bool(NSUserDefaults.standardUserDefaults().boolForKey_(BLUR_DEFAULTS_KEY))
+        except Exception:
+            self.blurBehind = False
+
+    # Wide and short, at the top centre of the screen (near the camera)
+    def toggleTeleprompter_(self, sender):
+        if self.isCollapsed:
+            self.toggleCollapsed_(None)
+        if not self.isTeleprompter:
+            self._preTeleprompterFrame = self.window.frame()
+            screen = self.window.screen() or NSScreen.mainScreen()
+            vf = screen.visibleFrame()
+            w = min(TELEPROMPTER_WIDTH[1], max(TELEPROMPTER_WIDTH[0], vf.size.width * TELEPROMPTER_WIDTH[2]))
+            h = min(TELEPROMPTER_HEIGHT[1], max(TELEPROMPTER_HEIGHT[0], vf.size.height * TELEPROMPTER_HEIGHT[2]))
+            w, h = min(w, vf.size.width - 16), min(h, vf.size.height - 8)
+            x = vf.origin.x + (vf.size.width - w) / 2
+            y = vf.origin.y + vf.size.height - h - 4
+            self.isTeleprompter = True
+            self.window.setFrame_display_animate_(NSMakeRect(x, y, w, h), True, True)
+            print("🎬 Teleprompter mode on (button or ⌃⌥T to switch back)")
+        else:
+            self.isTeleprompter = False
+            f = self._preTeleprompterFrame
+            if f is not None:
+                self.window.setFrame_display_animate_(f, True, True)
+            self._ensureOnScreen()
+            print("🎬 Teleprompter mode off")
+        self._refreshComfortMenu()
+        self.teleprompter_button.setContentTintColor_(
+            NSColor.controlAccentColor() if self.isTeleprompter else ICON_TINT)
+        if not NSApp.isHidden():
+            self.window.orderFront_(None)
+
+    @objc.python_method
+    def _refreshComfortMenu(self):
+        for item, value in ((getattr(self, "teleprompter_item", None), self.isTeleprompter),
+                            (getattr(self, "blur_item", None), self.blurBehind)):
+            if item is not None:
+                item.setState_(NSControlStateValueOn if value else NSControlStateValueOff)
+
+    # ⌃⌥ + key from anywhere (global listener)
+    @objc.python_method
+    def handleWindowHotkey(self, keycode, shift):
+        if keycode == 17:          # T
+            if NSApp.isHidden() or not self.window.isVisible():
+                self.showWindow_(None)
+            self.toggleTeleprompter_(None)
+            return True
+        return self.moveWindowWithKey(keycode, shift)

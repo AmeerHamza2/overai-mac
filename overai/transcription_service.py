@@ -294,6 +294,8 @@ class TranscriptionService(NSObject):
         self._audioLock = threading.Lock()
         self._segmentAudio = []      # raw audio bytes of the sentence in progress
         self._segmentAudioBytes = 0
+        self._segmentAudioStart = 0.0   # seconds into the current request where the buffer starts
+        self._segmentAudioValid = True
         self._audioFormat = None     # (sampleRate, channels, formatFlags, bitsPerChannel)
         self._refiner = _get_refiner()
 
@@ -665,6 +667,8 @@ class TranscriptionService(NSObject):
         self._session += 1
         self._segments = []
         self._partial = ""
+        self._segmentAudioStart = 0.0
+        self._segmentAudioValid = True
         with self._audioLock:
             self._segmentAudio = []
             self._segmentAudioBytes = 0
@@ -692,10 +696,17 @@ class TranscriptionService(NSObject):
         with self._audioLock:
             chunks, self._segmentAudio = self._segmentAudio, []
             self._segmentAudioBytes = 0
+        valid = self._segmentAudioValid
+        self._segmentAudioStart = 0.0    # a new recognition request starts now
+        self._segmentAudioValid = True
         text = self._partial.strip()
         self._partial = ""
         if not text:
             return
+        self._addSentence(text, chunks if valid else None)
+
+    @objc.python_method
+    def _addSentence(self, text, chunks):
         segment = {"id": self._nextSegmentId, "text": text}
         self._nextSegmentId += 1
         self._segments.append(segment)
@@ -703,6 +714,53 @@ class TranscriptionService(NSObject):
         if refiner is not None and refiner.ready and chunks:
             refiner.submit(segment["id"], self._session, chunks, self._audioFormat,
                            text, self._onSentenceCorrected)
+
+    @staticmethod
+    def _isContinuation(previous, new):
+        """Is `new` the same sentence growing, or did Apple start a fresh one?"""
+        p, n = previous.lower().strip(), new.lower().strip()
+        if not p or not n:
+            return True
+        k = min(15, len(p), len(n))
+        if p[:k] == n[:k]:
+            return True
+        # first two words still the same (Apple sometimes re-spells the start)
+        if p.split()[:2] == n.split()[:2]:
+            return True
+        # new text is not shorter: probably a revision of the same sentence
+        return len(n) >= len(p) * 0.9
+
+    @objc.python_method
+    def _keepEarlierSentence(self, previous, result):
+        """Apple dropped `previous` from its result after a pause: keep it as a
+        finished sentence, and split the audio at the point the new text starts."""
+        cut = None
+        try:
+            segs = result.bestTranscription().segments()
+            if segs and len(segs) > 0:
+                cut = float(segs[0].timestamp())
+        except Exception:
+            cut = None
+        with self._audioLock:
+            chunks, self._segmentAudio = self._segmentAudio, []
+            self._segmentAudioBytes = 0
+        old_chunks, new_chunks = None, []
+        fmt = self._audioFormat
+        if self._segmentAudioValid and chunks and fmt and cut is not None:
+            rate, channels, flags, bits = fmt
+            frame = max(1, int(channels) * int(bits) // 8)
+            data = b"".join(chunks)
+            pos = int((cut - self._segmentAudioStart) * rate) * frame
+            if 0 < pos < len(data):
+                old_chunks, new_chunks = [data[:pos]], [data[pos:]]
+                self._segmentAudioStart = cut
+        if old_chunks is None:
+            # Couldn't split the audio safely: skip the accuracy pass for these two
+            self._segmentAudioValid = False
+        with self._audioLock:
+            self._segmentAudio = new_chunks + self._segmentAudio
+            self._segmentAudioBytes = sum(len(c) for c in self._segmentAudio)
+        self._addSentence(previous.strip(), old_chunks)
 
     @objc.python_method
     def _onSentenceCorrected(self, segmentId, session, text):
@@ -849,6 +907,8 @@ class TranscriptionService(NSObject):
             self._lastErrorCode = None
             self._consecutiveQuickFailures = 0
             self.currentTranscript = text
+            if self._partial and not self._isContinuation(self._partial, text):
+                self._keepEarlierSentence(self._partial, result)
             self._partial = text
             self._emit()
 

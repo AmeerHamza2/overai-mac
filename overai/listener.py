@@ -45,6 +45,9 @@ from Quartz import (
 from .constants import LAUNCHER_TRIGGER, LAUNCHER_TRIGGER_MASK, SCREENSHOT_TRIGGER
 from .health_checks import LOG_DIR
 
+# Command+Shift (+ Left/Right arrow) steps the overlay between left, centre and right
+MOVE_STEP_FLAGS = kCGEventFlagMaskCommand | kCGEventFlagMaskShift
+
 # File for storing the custom trigger
 TRIGGER_FILE = LOG_DIR / "custom_trigger.json"
 SPECIAL_KEY_NAMES = {
@@ -203,11 +206,18 @@ def global_show_hide_listener(app):
                 print("  Received keys, establishing new shortcut..", flush=True)
                 handle_new_trigger(event, flags, keycode)
                 return None
-            # Control+Option+arrows / C: move the overlay (Shift = small nudge)
+            # Control+Option shortcuts (work from any app):
+            #   arrows = jump to edge (+Shift = nudge), C = center, T = teleprompter
             ctrl_opt = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate
             if (flags & ctrl_opt) == ctrl_opt and not (flags & kCGEventFlagMaskCommand) \
-                    and keycode in (123, 124, 125, 126, 8):
-                if app.moveWindowWithKey(keycode, bool(flags & kCGEventFlagMaskShift)):
+                    and keycode in (123, 124, 125, 126, 8, 17):
+                if app.handleWindowHotkey(keycode, bool(flags & kCGEventFlagMaskShift)):
+                    return None
+            # Command+Shift+Left/Right: step the overlay left / centre / right.
+            # Only while the overlay is showing - otherwise the keys work as usual.
+            elif keycode in (123, 124) and (flags & MOVE_STEP_FLAGS) == MOVE_STEP_FLAGS \
+                    and not (flags & (kCGEventFlagMaskControl | kCGEventFlagMaskAlternate)):
+                if app.stepWindowPosition(-1 if keycode == 123 else 1):
                     return None
             # Silent screenshot into the AI chat (Command+Shift+1 by default)
             elif keycode == SCREENSHOT_TRIGGER["key"] and (flags & SCREENSHOT_TRIGGER["flags"]) == SCREENSHOT_TRIGGER["flags"]:
